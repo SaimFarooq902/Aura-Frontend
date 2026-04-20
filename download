@@ -1,0 +1,49 @@
+import { Request, Response, NextFunction } from 'express';
+import { verifyToken } from './authUtils';
+import db from './db';
+
+export const authenticateUser = (req: Request, res: Response, next: NextFunction) => {
+  const authHeader = req.headers.authorization;
+  const accessToken = req.cookies.accessToken || (authHeader?.startsWith('Bearer ') ? authHeader.split(' ')[1] : null);
+  const refreshToken = req.cookies.refreshToken;
+
+  if (!accessToken) {
+    if (!refreshToken) {
+      // If it's a guest request (no token), we might still want to allow it for some routes
+      // But for now, let's just set user to null and let the route decide
+      (req as any).user = null;
+      return next();
+    }
+    
+    // Attempt refresh
+    const decoded = verifyToken(refreshToken);
+    if (!decoded) {
+      (req as any).user = null;
+      return next();
+    }
+
+    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(decoded.userId);
+    if (!user) {
+      (req as any).user = null;
+      return next();
+    }
+
+    (req as any).user = user;
+    return next();
+  }
+
+  const decoded = verifyToken(accessToken);
+  if (!decoded) {
+    (req as any).user = null;
+    return next();
+  }
+
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(decoded.userId);
+  if (!user) {
+    (req as any).user = null;
+    return next();
+  }
+
+  (req as any).user = user;
+  next();
+};

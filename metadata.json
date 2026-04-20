@@ -1,0 +1,80 @@
+import express from 'express';
+import passport from 'passport';
+import { Strategy as GoogleStrategy } from 'passport-google-oauth20';
+import { v4 as uuidv4 } from 'uuid';
+import db from '../lib/db';
+import { generateAccessToken, generateRefreshToken } from '../lib/authUtils';
+
+const router = express.Router();
+
+passport.use(new GoogleStrategy({
+    clientID: process.env.GOOGLE_CLIENT_ID || 'MISSING_CLIENT_ID',
+    clientSecret: process.env.GOOGLE_CLIENT_SECRET || 'MISSING_CLIENT_SECRET',
+    callbackURL: `${process.env.APP_URL}/auth/google/callback`,
+    proxy: true,
+  },
+  async (accessToken, refreshToken, profile, done) => {
+    try {
+      const email = profile.emails?.[0]?.value;
+      const googleId = profile.id;
+      const name = profile.displayName;
+      const profileImage = profile.photos?.[0]?.value;
+
+      if (!email) {
+        return done(new Error('No email found in Google profile'), false);
+      }
+
+      let user = db.prepare('SELECT * FROM users WHERE googleId = ? OR email = ?').get(googleId, email);
+
+      if (!user) {
+        const userId = uuidv4();
+        db.prepare('INSERT INTO users (id, email, googleId, name, profileImage) VALUES (?, ?, ?, ?, ?)').run(userId, email, googleId, name, profileImage);
+        user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+      } else if (!user.googleId) {
+        // Link Google account to existing manual account
+        db.prepare('UPDATE users SET googleId = ?, profileImage = ? WHERE id = ?').run(googleId, profileImage, user.id);
+        user = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+      }
+
+      return done(null, user);
+    } catch (error) {
+      return done(error, false);
+    }
+  }
+));
+
+router.get('/google', passport.authenticate('google', { scope: ['profile', 'email'] }));
+
+router.get('/google/callback', 
+  passport.authenticate('google', { session: false, failureRedirect: '/login?error=google_auth_failed' }),
+  (req, res) => {
+    const user = req.user as any;
+    if (!user) {
+      return res.redirect('/login?error=user_not_found');
+    }
+
+    const accessToken = generateAccessToken(user.id);
+    const refreshToken = generateRefreshToken(user.id, true); // Default to remember me for Google
+
+    res.cookie('accessToken', accessToken, { httpOnly: true, secure: true, sameSite: 'none', maxAge: 15 * 60 * 1000 });
+    res.cookie('refreshToken', refreshToken, { httpOnly: true, secure: true, sameSite: 'none', maxAge: 30 * 24 * 60 * 60 * 1000 });
+
+    res.send(`
+      <html>
+        <body>
+          <script>
+            if (window.opener) {
+              window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS', user: ${JSON.stringify({ id: user.id, email: user.email, name: user.name, profileImage: user.profileImage })} }, '*');
+              window.close();
+            } else {
+              window.location.href = '/';
+            }
+          </script>
+          <p>Authentication successful. This window should close automatically.</p>
+        </body>
+      </html>
+    `);
+  }
+);
+
+export default router;
